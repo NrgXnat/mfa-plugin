@@ -14,13 +14,11 @@ import org.springframework.mock.web.MockFilterChain;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.mock.web.MockHttpSession;
-import org.springframework.web.util.WebUtils;
 
 import javax.servlet.http.HttpServletResponse;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
@@ -29,6 +27,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -247,7 +246,22 @@ public class MultifactorAuthenticationFilterTest {
     }
 
     @Test
-    public void leavesTheExpiredPasswordCheckAloneForUsersWhoDoNotNeedMfa() throws Exception {
+    public void doesNotHoldBackTheExpiredPasswordCheckForUsersWhoDoNotNeedMfa() throws Exception {
+        when(service.isMFARequired("tester")).thenReturn(false);
+        run(request(ORDINARY_PATH));
+        assertNull(session.getAttribute(MFAConstants.XNAT_PASSWORD_EXPIRED));
+        assertNull(session.getAttribute(MFAConstants.MFA_DEFERRED_EXPIRY_CHECK));
+    }
+
+    /**
+     * If MFA stops applying part way through a session, for example because an administrator turns it off, a check
+     * held back on an earlier request has to be handed back to XNAT.
+     */
+    @Test
+    public void restoresTheExpiredPasswordCheckWhenMfaStopsApplying() throws Exception {
+        run(request(ORDINARY_PATH));
+        assertEquals(Boolean.TRUE, session.getAttribute(MFAConstants.MFA_DEFERRED_EXPIRY_CHECK));
+
         when(service.isMFARequired("tester")).thenReturn(false);
         run(request(ORDINARY_PATH));
         assertNull(session.getAttribute(MFAConstants.XNAT_PASSWORD_EXPIRED));
@@ -285,28 +299,39 @@ public class MultifactorAuthenticationFilterTest {
      */
     @Test
     public void sendsOneCodeForRequestsThatArriveTogether() throws Exception {
-        session.setAttribute(WebUtils.SESSION_MUTEX_ATTRIBUTE, new Object());
+        session = new ConcurrentSession();
 
         final int            requests = 8;
         final CyclicBarrier  start    = new CyclicBarrier(requests);
-        final CountDownLatch sending  = new CountDownLatch(1);
+        final CountDownLatch first    = new CountDownLatch(1);
+        final CountDownLatch second   = new CountDownLatch(2);
+        final CountDownLatch release  = new CountDownLatch(1);
 
-        // Hold the first sender inside sendCode, so the others are all inside the filter at the same time.
-        doAnswer(invocation -> sending.await(5, TimeUnit.SECONDS)).when(service).sendCode(user);
+        // A sender stays inside sendCode until released, as it would while a mail server is slow to answer, so any
+        // second request that gets as far as sending is caught doing it.
+        doAnswer(invocation -> {
+            first.countDown();
+            second.countDown();
+            release.await(5, TimeUnit.SECONDS);
+            return null;
+        }).when(service).sendCode(user);
 
         executor = Executors.newFixedThreadPool(requests);
-        final List<Callable<Void>> calls = new ArrayList<>();
+        final List<Future<?>> results = new ArrayList<>();
         for (int index = 0; index < requests; index++) {
-            calls.add(() -> {
+            results.add(executor.submit(() -> {
                 start.await(5, TimeUnit.SECONDS);
                 run(request("/xapi/access/displays/browseable"));
                 return null;
-            });
+            }));
         }
 
-        final List<Future<Void>> results = executor.invokeAll(calls, 15, TimeUnit.SECONDS);
-        sending.countDown();
-        for (final Future<Void> result : results) {
+        assertTrue("One of the requests should send a code", first.await(5, TimeUnit.SECONDS));
+        // Give the other requests time to reach sendCode while the first is still inside it. With one code per
+        // session none of them ever does, and this wait simply runs out.
+        second.await(500, TimeUnit.MILLISECONDS);
+        release.countDown();
+        for (final Future<?> result : results) {
             // Rethrows whatever a request threw, and fails rather than passing quietly if one never finished.
             result.get(5, TimeUnit.SECONDS);
         }
@@ -328,6 +353,25 @@ public class MultifactorAuthenticationFilterTest {
     @Test
     public void doesNotShowTheErrorPageWithoutAnError() throws Exception {
         assertEquals(VERIFICATION_PATH, run(request(ERROR_PATH)).redirectedTo());
+    }
+
+    // Misconfiguration.
+
+    @Test
+    public void refusesRatherThanRedirectingNowhereWhenNoVerificationPageIsConfigured() throws Exception {
+        when(strategy.getVerificationTemplatePath()).thenReturn(null);
+
+        final Result result = run(request(ORDINARY_PATH));
+        assertEquals(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, result.status());
+        assertFalse(result.reachedXnat());
+        verify(service, never()).sendCode(any(UserI.class));
+    }
+
+    @Test
+    public void sendsGuestsToTheSiteRootWhenNoLandingPageIsConfigured() throws Exception {
+        when(user.isGuest()).thenReturn(true);
+        when(preferences.getMfaRedirectPath()).thenReturn(null);
+        assertEquals("/", run(request(VERIFICATION_PATH)).redirectedTo());
     }
 
     // Switching to the email backup.
@@ -361,16 +405,13 @@ public class MultifactorAuthenticationFilterTest {
 
     @Test
     public void addsTheContextPathToRedirects() throws Exception {
-        final MockHttpServletRequest request = request(ORDINARY_PATH);
-        request.setContextPath("/xnat");
-        assertEquals("/xnat" + VERIFICATION_PATH, run(request).redirectedTo());
+        assertEquals("/xnat" + VERIFICATION_PATH, run(requestUnder("/xnat", ORDINARY_PATH)).redirectedTo());
     }
 
     @Test
     public void matchesItsOwnPagesUnderAContextPath() throws Exception {
-        final MockHttpServletRequest request = request(VERIFICATION_PATH);
-        request.setContextPath("/xnat");
-        assertTrue("The verification page has to render under a context path", run(request).reachedXnat());
+        assertTrue("The verification page has to render under a context path",
+                   run(requestUnder("/xnat", VERIFICATION_PATH)).reachedXnat());
     }
 
     // Helpers.
@@ -397,6 +438,17 @@ public class MultifactorAuthenticationFilterTest {
         } else {
             request.setServletPath(path);
         }
+        return request;
+    }
+
+    /**
+     * Builds a request for a deployment under a context path. The container puts the context path at the front of
+     * the request URI but not in the servlet path, so the request URI here differs from the path the filter compares.
+     */
+    private MockHttpServletRequest requestUnder(final String contextPath, final String path) {
+        final MockHttpServletRequest request = request(path);
+        request.setContextPath(contextPath);
+        request.setRequestURI(contextPath + path);
         return request;
     }
 
@@ -429,6 +481,40 @@ public class MultifactorAuthenticationFilterTest {
          */
         private boolean reachedXnat() {
             return chain.getRequest() != null;
+        }
+
+        private int status() {
+            return response.getStatus();
+        }
+    }
+
+    /**
+     * A session as Tomcat provides one. Its attributes are safe to read and write from several threads at once, and
+     * because XNAT registers no session mutex, {@code WebUtils.getSessionMutex} locks the session object itself. The
+     * attributes are guarded by a lock of their own, as Tomcat's are, so reading one never waits on that mutex.
+     */
+    private static class ConcurrentSession extends MockHttpSession {
+        private final Object attributes = new Object();
+
+        @Override
+        public Object getAttribute(final String name) {
+            synchronized (attributes) {
+                return super.getAttribute(name);
+            }
+        }
+
+        @Override
+        public void setAttribute(final String name, final Object value) {
+            synchronized (attributes) {
+                super.setAttribute(name, value);
+            }
+        }
+
+        @Override
+        public void removeAttribute(final String name) {
+            synchronized (attributes) {
+                super.removeAttribute(name);
+            }
         }
     }
 }

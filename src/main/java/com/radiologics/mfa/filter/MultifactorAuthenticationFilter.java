@@ -120,14 +120,16 @@ public class MultifactorAuthenticationFilter extends OncePerRequestFilter {
             // Set the token as verified here even though it isn't. This way they won't get blocked if they
             // request a jsessionid using an alias token and then try to pass the cookie in subsequent requests.
             httpSession.setAttribute(MFAConstants.MFA_TOKEN_VERIFIED, true);
+            restoreExpiryCheck(httpSession);
             filterChain.doFilter(request, response);
             return;
         }
 
         if (user.isGuest()) {
-            // A guest has no MFA to complete, so the MFA pages would only render an empty form for them.
+            // A guest has no MFA to complete, so the MFA pages would only render an empty form for them. Send them to
+            // the configured landing page, or to the site root if that setting has been cleared.
             if (mfaPagePaths.contains(path)) {
-                redirect(request, response, mfaPreferences.getMfaRedirectPath());
+                redirect(request, response, StringUtils.defaultIfBlank(mfaPreferences.getMfaRedirectPath(), "/"));
                 return;
             }
             filterChain.doFilter(request, response);
@@ -197,7 +199,7 @@ public class MultifactorAuthenticationFilter extends OncePerRequestFilter {
             mfaStrategy = multifactorAuthenticationService.getPreferredMFAStrategy(mfe);
         } catch (MFAStrategyNotFoundException e) {
             log.error("Failed to retrieve mfaStrategy for user: {}.", user.getUsername(), e);
-            response.sendError(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, "Multi-factor authentication is not configured correctly. Please contact your site administrator.");
+            refuseMisconfigured(response);
             return;
         }
 
@@ -211,30 +213,45 @@ public class MultifactorAuthenticationFilter extends OncePerRequestFilter {
             return;
         }
 
-        // Send one code per session. A page makes several requests at once, and each code replaces the one before it,
-        // so sending a code per request leaves the user with a mailbox of codes of which only the last one works. Only
-        // the test and set is locked: sending the code talks to a mail or SMS server, and holding the session's lock
-        // across that would stall every other request this session has in flight.
-        final boolean sendCode;
-        synchronized (WebUtils.getSessionMutex(httpSession)) {
-            sendCode = !BooleanUtils.toBoolean((Boolean) httpSession.getAttribute(MFAConstants.MFA_TOKEN_SENT));
-            if (sendCode) {
-                httpSession.setAttribute(MFAConstants.MFA_TOKEN_SENT, true);
-            }
+        // Without a page to enter it on, a code would only land in the user's mailbox to no purpose, and the redirect
+        // below would point nowhere, so check for one before sending anything.
+        final String verificationPath = mfaStrategy.getVerificationTemplatePath();
+        if (StringUtils.isBlank(verificationPath)) {
+            log.error("The multi-factor authentication method {} has no verification page configured, so user {} cannot be asked for a code.", mfaStrategy.getVector(), user.getUsername());
+            refuseMisconfigured(response);
+            return;
         }
-        if (sendCode) {
-            try {
-                multifactorAuthenticationService.sendCode(user);
-            } catch (Exception e) {
-                log.error("Failed to send a multi-factor authentication code to user: {}.", user.getUsername(), e);
-                httpSession.setAttribute(MFAConstants.MFA_TOKEN_SENT, false);
-                httpSession.setAttribute(MFAConstants.MFA_ERROR, true);
+
+        // Send one code per session. A page makes several requests at once, and each code replaces the one before it,
+        // so sending a code per request leaves the user with a mailbox of codes of which only the last one works.
+        //
+        // Every send for a session, this one and a resend through /xapi/mfa/send_code, holds the session's lock for
+        // the whole send. Two sends therefore never overlap, and the newest email always carries the code that will be
+        // checked. The flag is read once before taking the lock, so requests that arrive after a code is on its way go
+        // straight to the verification page rather than queueing behind the mail server.
+        if (!isCodeSent(httpSession)) {
+            boolean sendFailed = false;
+            synchronized (WebUtils.getSessionMutex(httpSession)) {
+                if (!isCodeSent(httpSession)) {
+                    httpSession.setAttribute(MFAConstants.MFA_TOKEN_SENT, true);
+                    try {
+                        multifactorAuthenticationService.sendCode(user);
+                    } catch (Exception e) {
+                        log.error("Failed to send a multi-factor authentication code to user: {}.", user.getUsername(), e);
+                        // There is still no code for this session. Because every send holds the lock, clearing the
+                        // flag here can't wipe out a code that another request has just sent.
+                        httpSession.setAttribute(MFAConstants.MFA_TOKEN_SENT, false);
+                        httpSession.setAttribute(MFAConstants.MFA_ERROR, true);
+                        sendFailed = true;
+                    }
+                }
+            }
+            if (sendFailed) {
                 redirect(request, response, errorPath);
                 return;
             }
         }
 
-        final String verificationPath = mfaStrategy.getVerificationTemplatePath();
         if (StringUtils.equals(path, verificationPath)) {
             filterChain.doFilter(request, response);
             return;
@@ -368,6 +385,26 @@ public class MultifactorAuthenticationFilter extends OncePerRequestFilter {
      */
     private static boolean hasMfaError(final HttpSession session) {
         return BooleanUtils.toBoolean((Boolean) session.getAttribute(MFAConstants.MFA_ERROR));
+    }
+
+    /**
+     * Indicates whether a code has already been sent for this session.
+     *
+     * @param session The session to check.
+     *
+     * @return Whether this session already has a code.
+     */
+    private static boolean isCodeSent(final HttpSession session) {
+        return BooleanUtils.toBoolean((Boolean) session.getAttribute(MFAConstants.MFA_TOKEN_SENT));
+    }
+
+    /**
+     * Answers a request that can't go on because multi-factor authentication is not configured correctly.
+     *
+     * @param response The response to answer with.
+     */
+    private static void refuseMisconfigured(final HttpServletResponse response) throws IOException {
+        response.sendError(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, "Multi-factor authentication is not configured correctly. Please contact your site administrator.");
     }
 
     private boolean isAliasToken(HttpServletRequest request) {
