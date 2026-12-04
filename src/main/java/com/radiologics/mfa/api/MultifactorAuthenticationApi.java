@@ -52,6 +52,7 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestMethod;
 import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.util.WebUtils;
 
 import javax.mail.MessagingException;
 import javax.servlet.http.HttpSession;
@@ -114,11 +115,19 @@ public class MultifactorAuthenticationApi extends AbstractXapiRestController {
             return;
         }
         final UserI user = XDAT.getUserDetails();
-        MultifactorEntity mfe = multifactorAuthenticationService.getMultifactorAuth(user.getUsername());
-        mfe.setTempPreferredMfaBackup(mfe.getPreferredMfas());
-        mfe.setPreferredMfas(EmailAuthenticationStrategy.VECTOR);
-        multifactorAuthenticationService.update(mfe);
-        httpSession.setAttribute(MFAConstants.MFA_TOKEN_SENT, false);
+        synchronized (WebUtils.getSessionMutex(httpSession)) {
+            // Mark the session as using the backup before recording the backup itself. The filter puts the user's own
+            // method back whenever it finds a backup recorded and no mark on the session, so the other order leaves a
+            // window in which a request arriving between the two writes undoes the switch.
+            httpSession.setAttribute(MFAConstants.MFA_EMAIL_BACKUP_SESSION, true);
+            final MultifactorEntity mfe = multifactorAuthenticationService.getMultifactorAuth(user.getUsername());
+            mfe.setTempPreferredMfaBackup(mfe.getPreferredMfas());
+            mfe.setPreferredMfas(EmailAuthenticationStrategy.VECTOR);
+            multifactorAuthenticationService.update(mfe);
+            // Ask for an email code on the next request. Held under the same lock as every code send, so this can't
+            // land in the middle of one.
+            httpSession.setAttribute(MFAConstants.MFA_TOKEN_SENT, false);
+        }
         if (mfaPreferences.isMfaAdminEmailNotificationEnabled()) {
             sendAlertEmail(user.getUsername());
         }
@@ -228,8 +237,13 @@ public class MultifactorAuthenticationApi extends AbstractXapiRestController {
     @XapiRequestMapping(value = {"/send_code"}, method = RequestMethod.POST)
     public ResponseEntity<Void> sendCode(HttpSession httpSession) {
         try {
-            multifactorAuthenticationService.sendCode(XDAT.getUserDetails());
-            httpSession.setAttribute(MFAConstants.MFA_TOKEN_SENT, true);
+            // A resend always sends, but never at the same time as another code for this session. Each code replaces
+            // the one before it, so two overlapping sends could store their codes in the opposite order from the one
+            // their emails arrive in, leaving the newest email with a code that no longer works.
+            synchronized (WebUtils.getSessionMutex(httpSession)) {
+                multifactorAuthenticationService.sendCode(XDAT.getUserDetails());
+                httpSession.setAttribute(MFAConstants.MFA_TOKEN_SENT, true);
+            }
             return new ResponseEntity<>(HttpStatus.OK);
         } catch (MFAUserNotFoundException | MFAUserExemptException e) {
             return new ResponseEntity<>(HttpStatus.BAD_REQUEST);
