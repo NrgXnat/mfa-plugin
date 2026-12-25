@@ -108,6 +108,15 @@ dependencies {
     compileOnly "javax.servlet:javax.servlet-api"
 
     implementAndInclude "org.jboss.aerogear:aerogear-otp-java:1.0.0"
+
+    // XDAT, which the filter calls, needs these to load.
+    testRuntimeOnly "org.nrg:config"
+    testRuntimeOnly "org.nrg:notify"
+
+    testImplementation "junit:junit"
+    testImplementation "org.mockito:mockito-core"
+    testImplementation "org.springframework:spring-test"
+    testImplementation "javax.servlet:javax.servlet-api"
 }
 
 // Pulls in the Jenkins BUILD_NUMBER environment variable if available.

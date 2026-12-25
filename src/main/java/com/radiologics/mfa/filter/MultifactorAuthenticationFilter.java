@@ -125,7 +125,7 @@ public class MultifactorAuthenticationFilter extends OncePerRequestFilter {
         }
 
         // Always allow these requests if they have logged in
-        if (isUriAllowed(shortUri)) {
+        if (isUriAllowed(shortUri) || isStaticFile(request)) {
             filterChain.doFilter(request, response);
             return;
         }
@@ -222,6 +222,16 @@ public class MultifactorAuthenticationFilter extends OncePerRequestFilter {
             }
         }
         return false;
+    }
+
+    /**
+     * The verification and registration pages load XNAT's shared scripts, styles and images. Without them the page has
+     * no code box. XNAT serves these folders to logged-out users too, so this gives away nothing. The servlet path is
+     * used, not the URI, so API paths such as /xapi/themes stay blocked.
+     */
+    private boolean isStaticFile(final HttpServletRequest request) {
+        return StringUtils.equals(request.getMethod(), "GET") &&
+               StringUtils.startsWithAny(request.getServletPath(), "/scripts/", "/style/", "/images/", "/themes/");
     }
 
     private boolean isUriAllowed(String uri) {
